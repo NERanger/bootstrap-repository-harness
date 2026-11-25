@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+"""Mechanical validator for repositories bootstrapped with bootstrap-repository-harness."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+VENDOR_DIRS = (".cursor", ".claude", ".opencode", ".codex")
+SESSION_LEDGERS = ("agents/PLAN.md", "agents/TODO.md", "agents/LOG.md")
+SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+URL_SCHEMES = ("http://", "https://", "mailto:", "file://", "ftp://", "tel:")
+
+
+class Report:
+    def __init__(self) -> None:
+        self.passes: list[str] = []
+        self.warnings: list[str] = []
+        self.failures: list[str] = []
+
+    def ok(self, msg: str) -> None:
+        self.passes.append(msg)
+
+    def warn(self, msg: str) -> None:
+        self.warnings.append(msg)
+
+    def fail(self, msg: str) -> None:
+        self.failures.append(msg)
+
+    def print_and_exit_code(self) -> int:
+        for msg in self.passes:
+            print(f"PASS: {msg}")
+        for msg in self.warnings:
+            print(f"WARN: {msg}")
+        for msg in self.failures:
+            print(f"FAIL: {msg}")
+        print(
+            f"\nSummary: {len(self.passes)} passed, "
+            f"{len(self.warnings)} warning(s), {len(self.failures)} failed."
+        )
+        return 1 if self.failures else 0
+
+
+def strip_fenced_blocks(text: str) -> str:
+    """Replace lines inside markdown fenced code blocks with blank lines."""
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if fence_char is None:
+            m = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m:
+                fence_char = m.group(1)[0]
+                fence_len = len(m.group(1))
+                out.append("")
+                continue
+            out.append(line)
+        else:
+            if stripped.startswith(fence_char * fence_len) and not stripped.lstrip(fence_char).strip():
+                fence_char = None
+                fence_len = 0
+            out.append("")
+    return "\n".join(out)
+
+
+def extract_sections(text: str, heading_title: str) -> list[str]:
+    """Return bodies of all level-2 sections matching heading_title outside code fences."""
+    lines = text.splitlines()
+    sections: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    in_section = False
+    buf: list[str] = []
+    target = heading_title.strip().lower()
+
+    for line in lines:
+        stripped = line.lstrip()
+        if fence_char is None:
+            m_fence = re.match(r"^(`{3,}|~{3,})", stripped)
+            if m_fence:
+                fence_char = m_fence.group(1)[0]
+                fence_len = len(m_fence.group(1))
+                if in_section:
+                    buf.append(line)
+                continue
+        else:
+            if stripped.startswith(fence_char * fence_len) and not stripped.lstrip(fence_char).strip():
+                fence_char = None
+                fence_len = 0
+            if in_section:
+                buf.append(line)
+            continue
+
+        m_h = re.match(r"^(#{1,2})\s+(.*?)\s*$", line)
+        if m_h:
+            level = len(m_h.group(1))
+            title = m_h.group(2).strip().lower()
+            if in_section:
+                sections.append("\n".join(buf).strip())
+                buf = []
+                in_section = False
+            if level == 2 and title == target:
+                in_section = True
+            continue
+
+        if in_section:
+            buf.append(line)
+
+    if in_section:
+        sections.append("\n".join(buf).strip())
+
+    return sections
+
+
+def parse_bullets(block: str) -> tuple[list[str], list[str]]:
+    """Parse top-level `- ` bullets and return (normalized_bullets, stray_lines)."""
+    bullets: list[list[str]] = []
+    stray: list[str] = []
+    for raw_line in block.splitlines():
+        if not raw_line.strip():
+            continue
+        if re.match(r"^-\s+", raw_line):
+            bullets.append([raw_line[2:].strip()])
+        elif bullets and re.match(r"^\s+\S", raw_line):
+            bullets[-1].append(raw_line.strip())
+        else:
+            stray.append(raw_line)
+    normalized = [re.sub(r"\s+", " ", " ".join(parts)).strip() for parts in bullets]
+    return normalized, stray
+
+
+def load_canonical_principles(skill_md: Path) -> list[str]:
+    text = skill_md.read_text(encoding="utf-8")
+    sections = extract_sections(text, "Required durable contract")
+    if len(sections) != 1:
+        raise ValueError(
+            f"Expected 1 '## Required durable contract' section in {skill_md}, found {len(sections)}"
+        )
+    m = re.search(r"```markdown\s*\n(.*?)\n```", sections[0], re.DOTALL)
+    if not m:
+        raise ValueError(f"Could not find fenced markdown block in {skill_md}")
+    fenced = m.group(1)
+    ep_sections = extract_sections(fenced, "Engineering Principles")
+    if len(ep_sections) != 1:
+        raise ValueError(
+            f"Expected 1 '## Engineering Principles' heading inside canonical block in {skill_md}"
+        )
+    bullets, stray = parse_bullets(ep_sections[0])
+    if stray or not bullets:
+        raise ValueError(f"Canonical Engineering Principles block in {skill_md} is malformed")
+    return bullets
+
+
+def check_engineering_principles(
+    agents_md: Path, canonical: list[str], report: Report
+) -> None:
+    text = agents_md.read_text(encoding="utf-8")
+    sections = extract_sections(text, "Engineering Principles")
+    if len(sections) == 0:
+        report.fail(f"{agents_md}: missing '## Engineering Principles' section.")
+        return
+    if len(sections) > 1:
+        report.fail(
+            f"{agents_md}: found {len(sections)} '## Engineering Principles' sections; expected exactly 1."
+        )
+        return
+
+    actual, stray = parse_bullets(sections[0])
+    if stray:
+        report.fail(
+            f"{agents_md}: unexpected non-bullet content in '## Engineering Principles': {stray[0]!r}"
+        )
+        return
+
+    if len(actual) != len(canonical):
+        report.fail(
+            f"{agents_md}: '## Engineering Principles' has {len(actual)} bullets; "
+            f"expected {len(canonical)} canonical bullets."
+        )
+        return
+
+    mismatches = 0
+    for idx, (exp, got) in enumerate(zip(canonical, actual), start=1):
+        if exp != got:
+            mismatches += 1
+            report.fail(
+                f"{agents_md}: Engineering Principles bullet #{idx} differs from canonical text.\n"
+                f"  expected: {exp}\n"
+                f"  actual:   {got}"
+            )
+    if mismatches == 0:
+        report.ok(
+            f"{agents_md}: '## Engineering Principles' matches all {len(canonical)} canonical bullets verbatim."
+        )
+
+
+def check_markdown_links(md_file: Path, repo_root: Path, report: Report) -> None:
+    text = strip_fenced_blocks(md_file.read_text(encoding="utf-8"))
+    checked = 0
+    missing: list[str] = []
+    for m in MD_LINK_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        # Strip optional markdown link title: path "title"
+        target = raw.split()[0].strip("<>")
+        if target.startswith("#") or target.lower().startswith(URL_SCHEMES):
+            continue
+        if any(ch in target for ch in ("<", ">", "*", "{", "}")):
+            continue
+        path_part = unquote(target.split("#", 1)[0].split("?", 1)[0])
+        if not path_part:
+            continue
+        checked += 1
+        resolved = (md_file.parent / path_part).resolve()
+        if not resolved.exists():
+            missing.append(target)
+
+    rel = md_file.relative_to(repo_root)
+    if missing:
+        for item in missing:
+            report.fail(f"{rel}: broken relative link '{item}'.")
+    else:
+        report.ok(f"{rel}: verified {checked} relative link(s).")
+
+
+def parse_workflow_table(agents_md: Path) -> list[str]:
+    """Return raw repo-relative path strings listed in '## Repository Workflows'."""
+    text = agents_md.read_text(encoding="utf-8")
+    sections = extract_sections(text, "Repository Workflows")
+    if not sections:
+        return []
+
+    body = strip_fenced_blocks(sections[0])
+    paths: list[str] = []
+    path_col_idx: int | None = None
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if all(re.match(r"^:?-{3,}:?$", c) for c in cells if c):
+            continue
+        if path_col_idx is None:
+            lowered = [c.lower() for c in cells]
+            if "path" in lowered:
+                path_col_idx = lowered.index("path")
+            continue
+        if path_col_idx >= len(cells):
+            continue
+        cell = cells[path_col_idx]
+        m_link = MD_LINK_RE.search(cell)
+        raw_path = m_link.group(1).strip() if m_link else cell.strip("`").strip()
+        if not raw_path or any(ch in raw_path for ch in ("<", ">", "*")):
+            continue
+        paths.append(raw_path.lstrip("./"))
+    return paths
+
+
+def parse_frontmatter(skill_md: Path) -> tuple[dict[str, str] | None, str]:
+    text = skill_md.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return None, text
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return None, text
+
+    fm_lines = lines[1:end_idx]
+    body = "\n".join(lines[end_idx + 1 :])
+    data: dict[str, str] = {}
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        m = re.match(r"^([A-Za-z0-9_-]+):\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val in (">", ">-", "|", "|-"):
+            block: list[str] = []
+            i += 1
+            while i < len(fm_lines) and (fm_lines[i].startswith((" ", "\t")) or not fm_lines[i].strip()):
+                block.append(fm_lines[i].strip())
+                i += 1
+            data[key] = " ".join(part for part in block if part)
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        data[key] = val
+        i += 1
+    return data, body
+
+
+def discover_skills(
+    repo_root: Path, routed_paths: list[str], explicit_skill_root: str | None
+) -> list[Path]:
+    found: set[Path] = set()
+    roots: set[Path] = set()
+
+    if explicit_skill_root:
+        roots.add((repo_root / explicit_skill_root).resolve())
+    else:
+        default_root = (repo_root / "skills").resolve()
+        if default_root.is_dir():
+            roots.add(default_root)
+        for rel in routed_paths:
+            p = (repo_root / rel).resolve()
+            if p.name == "SKILL.md" and p.exists():
+                found.add(p)
+                if p.parent.parent.is_dir():
+                    roots.add(p.parent.parent)
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for candidate in root.glob("*/SKILL.md"):
+            found.add(candidate.resolve())
+
+    return sorted(found)
+
+
+def check_skills(
+    repo_root: Path,
+    routed_paths: list[str],
+    explicit_skill_root: str | None,
+    report: Report,
+) -> list[Path]:
+    routed_set: set[Path] = set()
+    for rel in routed_paths:
+        target = (repo_root / rel).resolve()
+        if not target.exists():
+            report.fail(f"AGENTS.md Repository Workflows path does not exist: '{rel}'.")
+        else:
+            routed_set.add(target)
+
+    skills = discover_skills(repo_root, routed_paths, explicit_skill_root)
+    if not skills:
+        if routed_paths:
+            report.ok("Repository Workflows paths verified.")
+        else:
+            report.ok("No repository skills present (zero skills is valid).")
+        return []
+
+    skills_ref = shutil.which("skills-ref")
+    for skill_md in skills:
+        rel = skill_md.relative_to(repo_root)
+        fm, body = parse_frontmatter(skill_md)
+        if fm is None:
+            report.fail(f"{rel}: missing or unclosed YAML frontmatter.")
+            continue
+
+        name = fm.get("name", "").strip()
+        desc = fm.get("description", "").strip()
+        if not name:
+            report.fail(f"{rel}: frontmatter missing 'name'.")
+        elif not SKILL_NAME_RE.match(name):
+            report.fail(f"{rel}: frontmatter name '{name}' must be lowercase hyphenated.")
+        elif name != skill_md.parent.name:
+            report.fail(
+                f"{rel}: frontmatter name '{name}' does not match directory '{skill_md.parent.name}'."
+            )
+
+        if not desc:
+            report.fail(f"{rel}: frontmatter missing 'description'.")
+
+        lower_body = body.lower()
+        lower_desc = desc.lower()
+        has_positive = "## use when" in lower_body or "use when" in lower_desc or "use only when" in lower_desc
+        has_negative = "## do not use when" in lower_body or "do not use" in lower_desc
+        if not has_positive:
+            report.fail(f"{rel}: missing positive trigger ('## Use When' or 'Use when' in description).")
+        if not has_negative:
+            report.fail(f"{rel}: missing negative boundary ('## Do Not Use When' or 'Do not use' in description).")
+
+        if skill_md not in routed_set:
+            report.fail(f"{rel}: not registered in root AGENTS.md '## Repository Workflows' table.")
+
+        if skills_ref:
+            proc = subprocess.run(
+                [skills_ref, "validate", str(skill_md.parent)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()
+                report.fail(f"{rel}: skills-ref validation failed: {detail}")
+            else:
+                report.ok(f"{rel}: passed skills-ref validation.")
+
+        check_markdown_links(skill_md, repo_root, report)
+
+    if not skills_ref:
+        report.ok(f"Checked {len(skills)} repository skill(s) (skills-ref not installed; skipped optional check).")
+    return skills
+
+
+def git_changed_paths(repo_root: Path) -> tuple[bool, set[str]]:
+    """Return (is_git_repo, set of repo-relative paths that are added/untracked/modified)."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, set()
+    status = subprocess.run(
+        ["git", "-C", str(repo_root), "status", "--porcelain", "-uall"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    changed: set[str] = set()
+    for line in status.stdout.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2]
+        path = line[3:].strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1].strip()
+        if code[0] in ("A", "?") or code[1] in ("?",):
+            changed.add(path.rstrip("/"))
+    return True, changed
+
+
+def check_forbidden_artifacts(
+    repo_root: Path, allowed_vendor_dirs: set[str], report: Report
+) -> None:
+    is_git, new_paths = git_changed_paths(repo_root)
+
+    for vdir in VENDOR_DIRS:
+        if vdir in allowed_vendor_dirs:
+            continue
+        full = repo_root / vdir
+        if not full.exists():
+            continue
+        newly_added = any(p == vdir or p.startswith(f"{vdir}/") for p in new_paths)
+        if is_git and newly_added:
+            report.fail(
+                f"Unapproved vendor directory '{vdir}/' was newly created. "
+                "Remove it or pass --allow-vendor-dirs if explicitly approved."
+            )
+        else:
+            report.warn(
+                f"Vendor directory '{vdir}/' exists in repository (pre-existing or non-git); "
+                "verify it was not introduced by this bootstrap."
+            )
+
+    for ledger in SESSION_LEDGERS:
+        full = repo_root / ledger
+        if not full.exists():
+            continue
+        if not is_git or ledger in new_paths:
+            report.fail(f"Persistent agent session ledger detected: '{ledger}'.")
+        else:
+            report.warn(f"Pre-existing session ledger '{ledger}' present in repository.")
+
+    if not any("vendor directory" in m.lower() for m in report.failures):
+        report.ok("No unapproved newly created vendor directories detected.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify a repository bootstrapped by bootstrap-repository-harness."
+    )
+    parser.add_argument(
+        "--repo-root",
+        required=True,
+        help="Path to the repository root containing AGENTS.md.",
+    )
+    parser.add_argument(
+        "--skill-root",
+        default=None,
+        help="Optional repo-relative path to the portable skills directory.",
+    )
+    parser.add_argument(
+        "--allow-vendor-dirs",
+        default="",
+        help="Comma-separated list of user-approved vendor directories (e.g. .cursor,.claude).",
+    )
+    args = parser.parse_args()
+
+    repo_root = Path(args.repo_root).resolve()
+    skill_md = Path(__file__).resolve().parent.parent / "SKILL.md"
+    report = Report()
+
+    if not repo_root.is_dir():
+        report.fail(f"Repository root does not exist or is not a directory: {repo_root}")
+        return report.print_and_exit_code()
+
+    try:
+        canonical = load_canonical_principles(skill_md)
+    except ValueError as exc:
+        report.fail(str(exc))
+        return report.print_and_exit_code()
+
+    agents_md = repo_root / "AGENTS.md"
+    if not agents_md.is_file():
+        report.fail(f"Root AGENTS.md not found at {agents_md}")
+        return report.print_and_exit_code()
+
+    check_engineering_principles(agents_md, canonical, report)
+    check_markdown_links(agents_md, repo_root, report)
+
+    # Also check links in nested AGENTS.md files (skipping .git, node_modules, .venv)
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__"}
+    for nested in sorted(repo_root.rglob("AGENTS.md")):
+        if nested == agents_md:
+            continue
+        if any(part in skip_dirs for part in nested.relative_to(repo_root).parts):
+            continue
+        check_markdown_links(nested, repo_root, report)
+
+    routed_paths = parse_workflow_table(agents_md)
+    check_skills(repo_root, routed_paths, args.skill_root, report)
+
+    allowed_vendors = {v.strip().rstrip("/") for v in args.allow_vendor_dirs.split(",") if v.strip()}
+    check_forbidden_artifacts(repo_root, allowed_vendors, report)
+
+    return report.print_and_exit_code()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
