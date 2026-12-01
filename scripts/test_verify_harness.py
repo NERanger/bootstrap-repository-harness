@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Zero-dependency unit tests for verify_harness.py."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+SKILL_MD = SCRIPTS_DIR.parent / "SKILL.md"
+VERIFY_SCRIPT = SCRIPTS_DIR / "verify_harness.py"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import verify_harness  # noqa: E402
+
+
+CANONICAL_BULLETS = verify_harness.load_canonical_principles(SKILL_MD)
+PRINCIPLES_BLOCK = "## Engineering Principles\n\n" + "\n".join(
+    f"- {bullet}" for bullet in CANONICAL_BULLETS
+)
+
+
+def write_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def run_verify(repo_root: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(VERIFY_SCRIPT), "--repo-root", str(repo_root), *extra_args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class VerifyHarnessTest(unittest.TestCase):
+    def test_agents_skills_default_and_dot_slash_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "docs/guide.md", "# Guide\n")
+            write_file(
+                root / ".agents/skills/sample/SKILL.md",
+                "---\n"
+                "name: sample\n"
+                "description: Use when testing sample behavior. Do not use for other tasks.\n"
+                "---\n\n"
+                "# Sample\n\n"
+                "See [guide](../../../docs/guide.md).\n",
+            )
+            write_file(
+                root / ".agents/skills/other/SKILL.md",
+                "---\n"
+                "name: other\n"
+                "description: Use when testing dot-slash path normalization. Do not use otherwise.\n"
+                "---\n\n"
+                "# Other\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `sample` | Testing sample | Other | `.agents/skills/sample/SKILL.md` |\n"
+                "| `other` | Testing other | Other | `./.agents/skills/other/SKILL.md` |\n",
+            )
+
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("0 warning(s), 0 failed.", proc.stdout)
+
+    def test_orphan_skill_and_missing_skill_md_in_agents_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root / ".agents/skills/orphan/SKILL.md",
+                "---\n"
+                "name: orphan\n"
+                "description: Use when testing orphan skill detection. Do not use elsewhere.\n"
+                "---\n\n"
+                "# Orphan\n",
+            )
+            (root / ".agents/skills/empty").mkdir(parents=True)
+            write_file(root / "AGENTS.md", f"# Repo\n\n{PRINCIPLES_BLOCK}\n")
+
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn(".agents/skills/orphan/SKILL.md: not registered", proc.stdout)
+            self.assertIn(".agents/skills/empty: skill directory is missing required 'SKILL.md'.", proc.stdout)
+
+    def test_legacy_skills_dir_warns_unless_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(
+                root / "skills/old/SKILL.md",
+                "---\n"
+                "name: old\n"
+                "description: Use when testing legacy skills path warning. Do not use otherwise.\n"
+                "---\n\n"
+                "# Old\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `old` | Legacy test | Other | `skills/old/SKILL.md` |\n",
+            )
+
+            warn_proc = run_verify(root)
+            self.assertEqual(warn_proc.returncode, 0, warn_proc.stdout + warn_proc.stderr)
+            self.assertIn("WARN:", warn_proc.stdout)
+            self.assertIn(".agents/skills/", warn_proc.stdout)
+
+            quiet_proc = run_verify(root, "--skill-root", "skills")
+            self.assertEqual(quiet_proc.returncode, 0, quiet_proc.stdout + quiet_proc.stderr)
+            self.assertIn("0 warning(s), 0 failed.", quiet_proc.stdout)
+
+    def test_broken_relative_link_in_agents_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "docs/guide.md", "# Guide\n")
+            write_file(
+                root / ".agents/skills/sample/SKILL.md",
+                "---\n"
+                "name: sample\n"
+                "description: Use when testing broken relative links. Do not use otherwise.\n"
+                "---\n\n"
+                "# Sample\n\n"
+                "See [bad](../../docs/guide.md).\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `sample` | Testing | Other | `.agents/skills/sample/SKILL.md` |\n",
+            )
+
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("broken relative link '../../docs/guide.md'", proc.stdout)
+
+    def test_skips_gitignored_nested_agents_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            write_file(root / ".gitignore", ".tools/\n")
+            write_file(root / "AGENTS.md", f"# Repo\n\n{PRINCIPLES_BLOCK}\n")
+            write_file(root / ".tools/dep/AGENTS.md", "Broken [dep](missing.md).\n")
+
+            proc_ignored = run_verify(root)
+            self.assertEqual(proc_ignored.returncode, 0, proc_ignored.stdout + proc_ignored.stderr)
+
+            write_file(root / "sub/AGENTS.md", "Broken [sub](missing.md).\n")
+            proc_nested = run_verify(root)
+            self.assertEqual(proc_nested.returncode, 1, proc_nested.stdout)
+            self.assertIn("sub/AGENTS.md: broken relative link 'missing.md'", proc_nested.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

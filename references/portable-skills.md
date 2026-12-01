@@ -19,15 +19,15 @@ Do not generate a skill for a few commands, static architecture facts, routine c
 
 Choose the skill root in this order:
 
-1. An existing repository-declared, tool-neutral Agent Skills directory.
-2. A location explicitly chosen by the user.
-3. `skills/<skill-name>/SKILL.md` when `skills/` does not collide with an application-owned directory.
+1. `.agents/skills/<skill-name>/SKILL.md` (the open Agent Skills standard directory auto-discovered across Antigravity, Codex, Claude Code, Cursor, OpenCode, Gemini CLI, and GitHub Copilot).
+2. An existing repository-declared portable skills directory if the repository already standardizes on one and explicitly keeps it.
+3. A location explicitly chosen by the user.
 
-If `skills/` collides with application code, ask the user for a tool-neutral path. Do not create `.cursor/`, `.claude/`, `.opencode/`, or `.codex/` unless explicitly approved. Approved vendor adapters must be thin pointers or symlinks to the portable skill, never duplicated copies.
+`.agents/skills/` is a cross-tool standard directory, distinct from single-vendor directories (`.cursor/`, `.claude/`, `.opencode/`, `.codex/`). Avoid top-level `skills/` on new bootstraps because major agent runtimes do not auto-discover it, and avoid vendor-specific manifests (such as `.agents/skills.json`) when portable `.agents/skills/` discovery works natively. If `.agents/skills/` or `skills/` collides with application code, ask the user for a tool-neutral path. Do not create `.cursor/`, `.claude/`, `.opencode/`, or `.codex/` unless explicitly approved. Approved vendor adapters must be thin pointers or symlinks to the portable skill, never duplicated copies.
 
 ## Invocation routing in `AGENTS.md`
 
-Register every generated skill in root `AGENTS.md` so agents without automatic skill discovery still find it:
+Register every generated skill in root `AGENTS.md` so humans and tools without automatic skill discovery still find it, and recommend enforcing `.agents/skills/` <-> `AGENTS.md` sync in the repository's invariant or lint check when one exists:
 
 ```markdown
 ## Repository Workflows
@@ -36,12 +36,15 @@ Before starting a matching task, read and follow the referenced workflow.
 
 | Workflow | Use When | Do Not Use When | Path |
 | --- | --- | --- | --- |
-| `<name>` | <specific positive trigger> | <nearby negative boundary> | `skills/<name>/SKILL.md` |
+| `<name>` | <specific positive trigger> | <nearby negative boundary> | `.agents/skills/<name>/SKILL.md` |
 ```
 
 ## Portable `SKILL.md` shape
 
 State both what the skill does and when to trigger in `description`. High-risk skills should start with `Use ONLY when...` and name the negative boundary. Omit `compatibility` unless the workflow strictly requires a specific tool, runtime, OS, package, or network capability.
+
+- For cross-cutting risk workflows (concurrency, locks, retries, waits, rollbacks, state transitions), write `description` and `Use When` to cover both **adding** and **modifying/removing** those mechanisms across every owning language and layer in the repository (for example backend services, frontend code, and ops scripts) so non-primary layers are not skipped.
+- Relative markdown links inside `.agents/skills/<name>/SKILL.md` resolve three levels up to the repository root (`../../../docs/...`).
 
 ```markdown
 ---
@@ -78,7 +81,7 @@ Appropriate when the repository has substantial module, mutable-state, boundary,
 
 ### 2. `verify-<app>` (runtime verification skill)
 
-Appropriate when the repository builds a runnable application, service, or CLI/TUI that lacks a scripted way for agents to drive real user paths and capture proof artifacts. Keep it strictly tool-neutral under the chosen skill root (`skills/verify-<app>/SKILL.md`).
+Appropriate when the repository builds a runnable application, service, or CLI/TUI that lacks a scripted way for agents to drive real user paths and capture proof artifacts. Keep it strictly tool-neutral under the chosen skill root (`.agents/skills/verify-<app>/SKILL.md`).
 
 Ground every section in observed repository commands (no placeholders):
 

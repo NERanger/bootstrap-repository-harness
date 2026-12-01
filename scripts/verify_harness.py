@@ -231,6 +231,12 @@ def check_markdown_links(md_file: Path, repo_root: Path, report: Report) -> None
         report.ok(f"{rel}: verified {checked} relative link(s).")
 
 
+def strip_dot_slash(raw_path: str) -> str:
+    while raw_path.startswith("./"):
+        raw_path = raw_path[2:]
+    return raw_path
+
+
 def parse_workflow_table(agents_md: Path) -> list[str]:
     """Return raw repo-relative path strings listed in '## Repository Workflows'."""
     text = agents_md.read_text(encoding="utf-8")
@@ -261,7 +267,7 @@ def parse_workflow_table(agents_md: Path) -> list[str]:
         raw_path = m_link.group(1).strip() if m_link else cell.strip("`").strip()
         if not raw_path or any(ch in raw_path for ch in ("<", ">", "*")):
             continue
-        paths.append(raw_path.lstrip("./"))
+        paths.append(strip_dot_slash(raw_path))
     return paths
 
 
@@ -306,16 +312,21 @@ def parse_frontmatter(skill_md: Path) -> tuple[dict[str, str] | None, str]:
 
 def discover_skills(
     repo_root: Path, routed_paths: list[str], explicit_skill_root: str | None
-) -> list[Path]:
+) -> tuple[list[Path], list[Path], list[Path]]:
     found: set[Path] = set()
     roots: set[Path] = set()
+    legacy_root_skills: list[Path] = []
 
     if explicit_skill_root:
         roots.add((repo_root / explicit_skill_root).resolve())
     else:
-        default_root = (repo_root / "skills").resolve()
-        if default_root.is_dir():
-            roots.add(default_root)
+        agents_skills_root = (repo_root / ".agents/skills").resolve()
+        if agents_skills_root.is_dir():
+            roots.add(agents_skills_root)
+        legacy_root = (repo_root / "skills").resolve()
+        if legacy_root.is_dir():
+            roots.add(legacy_root)
+            legacy_root_skills = sorted(p.resolve() for p in legacy_root.glob("*/SKILL.md"))
         for rel in routed_paths:
             p = (repo_root / rel).resolve()
             if p.name == "SKILL.md" and p.exists():
@@ -329,7 +340,7 @@ def discover_skills(
         for candidate in root.glob("*/SKILL.md"):
             found.add(candidate.resolve())
 
-    return sorted(found)
+    return sorted(found), sorted(roots), legacy_root_skills
 
 
 def check_skills(
@@ -346,11 +357,29 @@ def check_skills(
         else:
             routed_set.add(target)
 
-    skills = discover_skills(repo_root, routed_paths, explicit_skill_root)
+    skills, scanned_roots, legacy_root_skills = discover_skills(
+        repo_root, routed_paths, explicit_skill_root
+    )
+    if legacy_root_skills and not explicit_skill_root:
+        report.warn(
+            "Repository skills found under legacy 'skills/'; move them to '.agents/skills/' "
+            "for cross-agent auto-discovery (or pass --skill-root skills to silence this warning)."
+        )
+
+    missing_skill_md = False
+    for root in scanned_roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and not (child / "SKILL.md").is_file():
+                missing_skill_md = True
+                report.fail(f"{child.relative_to(repo_root)}: skill directory is missing required 'SKILL.md'.")
+
     if not skills:
         if routed_paths:
-            report.ok("Repository Workflows paths verified.")
-        else:
+            if len(routed_set) == len(routed_paths) and not missing_skill_md:
+                report.ok("Repository Workflows paths verified.")
+        elif not missing_skill_md:
             report.ok("No repository skills present (zero skills is valid).")
         return []
 
@@ -473,6 +502,54 @@ def check_forbidden_artifacts(
         report.ok("No unapproved newly created vendor directories detected.")
 
 
+def find_nested_agents_md(repo_root: Path, root_agents: Path) -> list[Path]:
+    """Return nested AGENTS.md files, skipping gitignored or hidden/tool directories."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--is-inside-work-tree"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        ls = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ":(glob)**/AGENTS.md",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ls.returncode == 0:
+            found: set[Path] = set()
+            for line in ls.stdout.splitlines():
+                rel = line.strip()
+                if not rel:
+                    continue
+                candidate = (repo_root / rel).resolve()
+                if candidate.is_file() and candidate != root_agents:
+                    found.add(candidate)
+            return sorted(found)
+
+    skip_dirs = {".git", ".tools", "node_modules", ".venv", "venv", "dist", "build", "__pycache__"}
+    nested_files: list[Path] = []
+    for nested in sorted(repo_root.rglob("AGENTS.md")):
+        if nested.resolve() == root_agents:
+            continue
+        rel_parts = nested.relative_to(repo_root).parts[:-1]
+        if any(part in skip_dirs or part.startswith(".") for part in rel_parts):
+            continue
+        nested_files.append(nested)
+    return nested_files
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Verify a repository bootstrapped by bootstrap-repository-harness."
@@ -516,13 +593,7 @@ def main() -> int:
     check_engineering_principles(agents_md, canonical, report)
     check_markdown_links(agents_md, repo_root, report)
 
-    # Also check links in nested AGENTS.md files (skipping .git, node_modules, .venv)
-    skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__"}
-    for nested in sorted(repo_root.rglob("AGENTS.md")):
-        if nested == agents_md:
-            continue
-        if any(part in skip_dirs for part in nested.relative_to(repo_root).parts):
-            continue
+    for nested in find_nested_agents_md(repo_root, agents_md.resolve()):
         check_markdown_links(nested, repo_root, report)
 
     routed_paths = parse_workflow_table(agents_md)
