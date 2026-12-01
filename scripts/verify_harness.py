@@ -4,12 +4,24 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import unquote
+
+
+def display_rel(path: Path, repo_root: Path) -> str:
+    try:
+        return path.relative_to(repo_root).as_posix()
+    except ValueError:
+        pass
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 VENDOR_DIRS = (".cursor", ".claude", ".opencode", ".codex")
 SESSION_LEDGERS = ("agents/PLAN.md", "agents/TODO.md", "agents/LOG.md")
@@ -223,7 +235,7 @@ def check_markdown_links(md_file: Path, repo_root: Path, report: Report) -> None
         if not resolved.exists():
             missing.append(target)
 
-    rel = md_file.relative_to(repo_root)
+    rel = display_rel(md_file, repo_root)
     if missing:
         for item in missing:
             report.fail(f"{rel}: broken relative link '{item}'.")
@@ -313,34 +325,44 @@ def parse_frontmatter(skill_md: Path) -> tuple[dict[str, str] | None, str]:
 def discover_skills(
     repo_root: Path, routed_paths: list[str], explicit_skill_root: str | None
 ) -> tuple[list[Path], list[Path], list[Path]]:
-    found: set[Path] = set()
-    roots: set[Path] = set()
+    found: dict[Path, Path] = {}
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
     legacy_root_skills: list[Path] = []
 
+    def add_root(root: Path) -> None:
+        logical = Path(os.path.normpath(root))
+        resolved = logical.resolve()
+        if resolved not in seen_roots:
+            seen_roots.add(resolved)
+            roots.append(logical)
+
     if explicit_skill_root:
-        roots.add((repo_root / explicit_skill_root).resolve())
+        add_root(repo_root / explicit_skill_root)
     else:
-        agents_skills_root = (repo_root / ".agents/skills").resolve()
+        agents_skills_root = repo_root / ".agents/skills"
         if agents_skills_root.is_dir():
-            roots.add(agents_skills_root)
-        legacy_root = (repo_root / "skills").resolve()
+            add_root(agents_skills_root)
+        legacy_root = repo_root / "skills"
         if legacy_root.is_dir():
-            roots.add(legacy_root)
-            legacy_root_skills = sorted(p.resolve() for p in legacy_root.glob("*/SKILL.md"))
+            legacy_root_skills = sorted(legacy_root.glob("*/SKILL.md"))
+            if legacy_root_skills:
+                add_root(legacy_root)
         for rel in routed_paths:
-            p = (repo_root / rel).resolve()
-            if p.name == "SKILL.md" and p.exists():
-                found.add(p)
-                if p.parent.parent.is_dir():
-                    roots.add(p.parent.parent)
+            logical = Path(os.path.normpath(repo_root / rel))
+            if logical.name == "SKILL.md" and logical.exists():
+                found.setdefault(logical.resolve(), logical)
+                if logical.parent.parent.is_dir():
+                    add_root(logical.parent.parent)
 
     for root in roots:
         if not root.is_dir():
             continue
-        for candidate in root.glob("*/SKILL.md"):
-            found.add(candidate.resolve())
+        for candidate in sorted(root.glob("*/SKILL.md")):
+            found.setdefault(candidate.resolve(), candidate)
 
-    return sorted(found), sorted(roots), legacy_root_skills
+    skills = sorted(found.values(), key=lambda p: display_rel(p, repo_root))
+    return skills, roots, legacy_root_skills
 
 
 def check_skills(
@@ -349,13 +371,15 @@ def check_skills(
     explicit_skill_root: str | None,
     report: Report,
 ) -> list[Path]:
-    routed_set: set[Path] = set()
+    routed_resolved: set[Path] = set()
+    routed_ok_count = 0
     for rel in routed_paths:
-        target = (repo_root / rel).resolve()
+        target = repo_root / rel
         if not target.exists():
             report.fail(f"AGENTS.md Repository Workflows path does not exist: '{rel}'.")
         else:
-            routed_set.add(target)
+            routed_ok_count += 1
+            routed_resolved.add(target.resolve())
 
     skills, scanned_roots, legacy_root_skills = discover_skills(
         repo_root, routed_paths, explicit_skill_root
@@ -373,11 +397,11 @@ def check_skills(
         for child in sorted(root.iterdir()):
             if child.is_dir() and not child.name.startswith(".") and not (child / "SKILL.md").is_file():
                 missing_skill_md = True
-                report.fail(f"{child.relative_to(repo_root)}: skill directory is missing required 'SKILL.md'.")
+                report.fail(f"{display_rel(child, repo_root)}: skill directory is missing required 'SKILL.md'.")
 
     if not skills:
         if routed_paths:
-            if len(routed_set) == len(routed_paths) and not missing_skill_md:
+            if routed_ok_count == len(routed_paths) and not missing_skill_md:
                 report.ok("Repository Workflows paths verified.")
         elif not missing_skill_md:
             report.ok("No repository skills present (zero skills is valid).")
@@ -385,7 +409,7 @@ def check_skills(
 
     skills_ref = shutil.which("skills-ref")
     for skill_md in skills:
-        rel = skill_md.relative_to(repo_root)
+        rel = display_rel(skill_md, repo_root)
         fm, body = parse_frontmatter(skill_md)
         if fm is None:
             report.fail(f"{rel}: missing or unclosed YAML frontmatter.")
@@ -414,7 +438,7 @@ def check_skills(
         if not has_negative:
             report.fail(f"{rel}: missing negative boundary ('## Do Not Use When' or 'Do not use' in description).")
 
-        if skill_md not in routed_set:
+        if skill_md.resolve() not in routed_resolved:
             report.fail(f"{rel}: not registered in root AGENTS.md '## Repository Workflows' table.")
 
         if skills_ref:

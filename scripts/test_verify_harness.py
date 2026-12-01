@@ -165,6 +165,60 @@ class VerifyHarnessTest(unittest.TestCase):
             self.assertEqual(proc_nested.returncode, 1, proc_nested.stdout)
             self.assertIn("sub/AGENTS.md: broken relative link 'missing.md'", proc_nested.stdout)
 
+    def test_ignores_application_owned_skills_dir_without_skill_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "skills/billing/service.py", "x = 1\n")
+            write_file(
+                root / ".agents/skills/deploy/SKILL.md",
+                "---\n"
+                "name: deploy\n"
+                "description: Use when deploying the app. Do not use for unit tests.\n"
+                "---\n\n"
+                "# Deploy\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `deploy` | Deploying | Unit tests | `.agents/skills/deploy/SKILL.md` |\n",
+            )
+
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("0 warning(s), 0 failed.", proc.stdout)
+
+    def test_symlinked_skill_pointing_outside_repo_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ext:
+            root = Path(tmp)
+            ext_skill = Path(ext) / "ext-skill"
+            write_file(ext_skill / "references/note.md", "# Note\n")
+            write_file(
+                ext_skill / "SKILL.md",
+                "---\n"
+                "name: ext-skill\n"
+                "description: Use when testing external symlinks. Do not use otherwise.\n"
+                "---\n\n"
+                "# Ext\n\n"
+                "See [ref](references/note.md).\n",
+            )
+            (root / ".agents/skills").mkdir(parents=True)
+            (root / ".agents/skills/ext-skill").symlink_to(ext_skill)
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `ext-skill` | Symlink test | Other | `.agents/skills/ext-skill/SKILL.md` |\n",
+            )
+
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("0 warning(s), 0 failed.", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
