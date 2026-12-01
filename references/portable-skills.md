@@ -73,13 +73,24 @@ Drop empty sections rather than keeping placeholder headers. Link to authoritati
 
 ## High-value candidate skills
 
-Evaluate these two candidates against the repository profile before inventing others:
+Evaluate these three candidates against the repository profile before inventing others:
 
 ### 1. `design-change`
 
 Appropriate when the repository has substantial module, mutable-state, boundary, or contract complexity and design proposals recur. For small repositories, keep the short decision rule in `AGENTS.md` instead.
 
-### 2. `verify-<app>` (runtime verification skill)
+### 2. `mechanism-change`
+
+Appropriate when the repository has recurring multi-round changes to stateful, concurrent, policy, or control-flow mechanisms where patches risk oscillating against past fixes. For small or straightforward repositories, the ninth Engineering Principle in `AGENTS.md` is sufficient without a separate skill.
+
+When generated under `.agents/skills/mechanism-change/SKILL.md`, keep it general and scenario-agnostic rather than locking it to one subsystem:
+
+- **Evolution audit**: trace how the current mechanism formed via `git log -p`, `git blame`, design docs, and tests before editing.
+- **Anti-oscillation check**: list historical failures and invariants protected by the current mechanism, verify the new change does not revert past fixes or repeat rejected approaches, and explicitly account for each constraint (preserve, retire with evidence, or escalate).
+- **Implicit assumptions**: inspect downstream callers, sibling readers, and lifecycle/rollback paths, and resist weakening or adding waits/retries to failing tests before auditing callers.
+- **Circuit breaker (`Stop And Ask`)**: stop and escalate for a first-principles redesign when history shows the mechanism has already flipped back and forth or when new goals directly conflict with a still-valid historical invariant.
+
+### 3. `verify-<app>` (runtime verification skill)
 
 Appropriate when the repository builds a runnable application, service, or CLI/TUI that lacks a scripted way for agents to drive real user paths and capture proof artifacts. Keep it strictly tool-neutral under the chosen skill root (`.agents/skills/verify-<app>/SKILL.md`).
 

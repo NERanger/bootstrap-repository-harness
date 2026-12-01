@@ -219,6 +219,18 @@ class VerifyHarnessTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("0 warning(s), 0 failed.", proc.stdout)
 
+    def test_enforces_nine_canonical_engineering_principles(self) -> None:
+        self.assertEqual(len(CANONICAL_BULLETS), 9)
+        eight_bullets = "## Engineering Principles\n\n" + "\n".join(
+            f"- {bullet}" for bullet in CANONICAL_BULLETS[:8]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "AGENTS.md", f"# Repo\n\n{eight_bullets}\n")
+            proc = run_verify(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertIn("expected 9 canonical bullets", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

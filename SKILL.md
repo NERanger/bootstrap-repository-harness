@@ -29,7 +29,7 @@ After bootstrap succeeds, future development follows the repository's `AGENTS.md
 
 ## Required durable contract
 
-Every successful bootstrap must materialize this exact `## Engineering Principles` section in the repository root `AGENTS.md`. Copy all eight bullets verbatim in this order. Do not summarize, paraphrase, reorder, omit, or replace the block with a link or a nested file. Surrounding repository rules may be stricter, but must not contradict or narrow these principles.
+Every successful bootstrap must materialize this exact `## Engineering Principles` section in the repository root `AGENTS.md`. Copy all nine bullets verbatim in this order. Do not summarize, paraphrase, reorder, omit, or replace the block with a link or a nested file. Surrounding repository rules may be stricter, but must not contradict or narrow these principles.
 
 ```markdown
 ## Engineering Principles
@@ -57,6 +57,11 @@ Every successful bootstrap must materialize this exact `## Engineering Principle
 - Before designing an unfamiliar solution, study how mature products, standards,
   or established implementations solve the problem. Prefer proven patterns and
   conventions.
+- Before modifying, relaxing, bypassing, or replacing an existing mechanism,
+  trace how it formed from git history, design docs, and tests to avoid
+  A-to-B-to-A oscillation loops. Preserve or explicitly retire its historical
+  invariants; if constraints conflict or the mechanism has already flipped
+  repeatedly, stop and redesign from first principles instead of patching.
 ```
 
 ## Core rules
@@ -158,7 +163,7 @@ If focused docs are missing or disorganized, read [references/authoritative-docs
 
 #### Step 4c. Portable repository skills
 
-Zero generated repository skills is valid. Only create a skill when a conditional, repeatable, multi-step workflow earns its place. Read [references/portable-skills.md](references/portable-skills.md) for qualification rules, tool-neutral placement, the routing table, skill skeleton, `design-change`, and tool-neutral `verify-<app>` guidance.
+Zero generated repository skills is valid. Only create a skill when a conditional, repeatable, multi-step workflow earns its place. Read [references/portable-skills.md](references/portable-skills.md) for qualification rules, tool-neutral placement, the routing table, skill skeleton, `design-change`, `mechanism-change`, and tool-neutral `verify-<app>` guidance.
 
 ### 5. Verify before reporting done
 
