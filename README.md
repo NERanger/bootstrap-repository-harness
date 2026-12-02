@@ -1,5 +1,7 @@
 # bootstrap-repository-harness
 
+**Upstream source:** [NERanger/bootstrap-repository-harness](https://github.com/NERanger/bootstrap-repository-harness) — latest updates, issues, and contributions.
+
 An Agent Skill that turns a software repository into a durable, tool-neutral development contract.
 
 Use it once when bootstrapping, migrating, or rebuilding a repository's `AGENTS.md`, authoritative documentation, and portable repository skills. After bootstrap succeeds, routine development follows the generated repository files rather than loading this skill again.
