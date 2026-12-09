@@ -231,6 +231,128 @@ class VerifyHarnessTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1, proc.stdout)
             self.assertIn("expected 9 canonical bullets", proc.stdout)
 
+    def test_inline_backtick_paths_verified_and_broken_caught(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "docs/guide.md", "# Guide\n")
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Notes\n\n"
+                "Read `docs/guide.md` and `docs/guide.md#section`.\n"
+                "Placeholders like `docs/<name>.md`, `docs/*.md`, and `/api/foo` are ignored.\n\n"
+                "```bash\n"
+                "echo `docs/fake-in-fence.md`\n"
+                "```\n",
+            )
+            ok_proc = run_verify(root)
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("AGENTS.md: verified 1 inline path(s).", ok_proc.stdout)
+
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Notes\n\n"
+                "Read `docs/guide.md` and `docs/deleted.md`.\n",
+            )
+            bad_proc = run_verify(root)
+            self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout)
+            self.assertIn("AGENTS.md: referenced path 'docs/deleted.md' does not exist.", bad_proc.stdout)
+
+    def test_inline_backtick_paths_skips_gitignored_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            write_file(root / ".gitignore", "dist/\n.mica/\n")
+            (root / "dist").mkdir()
+            (root / ".mica").mkdir()
+            write_file(root / "docs/guide.md", "# Guide\n")
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Notes\n\n"
+                "Outputs live at `dist/app.js` and `.mica/logs/app.log`.\n",
+            )
+            ok_proc = run_verify(root)
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Notes\n\n"
+                "Outputs live at `dist/app.js`, missing doc `docs/missing.md`.\n",
+            )
+            bad_proc = run_verify(root)
+            self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout)
+            self.assertIn("AGENTS.md: referenced path 'docs/missing.md' does not exist.", bad_proc.stdout)
+
+    def test_chinese_skill_triggers_accepted_and_missing_negative_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_path = root / ".agents/skills/cn-flow/SKILL.md"
+            write_file(
+                skill_path,
+                "---\n"
+                "name: cn-flow\n"
+                "description: 本地栈启动流程。\n"
+                "---\n\n"
+                "# 中文工作流\n\n"
+                "## 适用场景\n\n"
+                "- 本地调试。\n\n"
+                "## 不适用场景\n\n"
+                "- 常规单元测试。\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Repository Workflows\n\n"
+                "| Workflow | Use When | Do Not Use When | Path |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `cn-flow` | 本地调试 | 常规单元测试 | `.agents/skills/cn-flow/SKILL.md` |\n",
+            )
+            ok_proc = run_verify(root)
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+
+            write_file(
+                skill_path,
+                "---\n"
+                "name: cn-flow\n"
+                "description: 本地栈启动流程。\n"
+                "---\n\n"
+                "# 中文工作流\n\n"
+                "## 适用场景\n\n"
+                "- 本地调试。\n",
+            )
+            bad_proc = run_verify(root)
+            self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout)
+            self.assertIn("missing negative boundary", bad_proc.stdout)
+
+    def test_referenced_docs_index_links_verified(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_file(root / "docs/guide.md", "# Guide\n")
+            write_file(
+                root / "docs/README.md",
+                "# Docs\n\n- [Guide](guide.md)\n- [Broken](missing.md)\n",
+            )
+            write_file(
+                root / "AGENTS.md",
+                f"# Repo\n\n{PRINCIPLES_BLOCK}\n\n"
+                "## Docs\n\n"
+                "See `docs/README.md` for authority index.\n",
+            )
+            bad_proc = run_verify(root)
+            self.assertEqual(bad_proc.returncode, 1, bad_proc.stdout)
+            self.assertIn("docs/README.md: broken relative link 'missing.md'.", bad_proc.stdout)
+
+            write_file(
+                root / "docs/README.md",
+                "# Docs\n\n- [Guide](guide.md)\n",
+            )
+            ok_proc = run_verify(root)
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("docs/README.md: verified 1 relative link(s).", ok_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

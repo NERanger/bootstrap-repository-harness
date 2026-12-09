@@ -27,7 +27,13 @@ VENDOR_DIRS = (".cursor", ".claude", ".opencode", ".codex")
 SESSION_LEDGERS = ("agents/PLAN.md", "agents/TODO.md", "agents/LOG.md")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 URL_SCHEMES = ("http://", "https://", "mailto:", "file://", "ftp://", "tel:")
+SKIP_GENERATED_SEGMENTS = {"node_modules", "dist", "build", ".venv", "venv", "__pycache__"}
+POSITIVE_BODY_MARKERS = ("## use when", "## 适用场景", "## 使用场景", "## 何时使用")
+POSITIVE_DESC_MARKERS = ("use when", "use only when", "适用于", "仅在", "何时使用", "当需要")
+NEGATIVE_BODY_MARKERS = ("## do not use when", "## 不适用场景", "## 何时不使用", "## 不要用于")
+NEGATIVE_DESC_MARKERS = ("do not use", "don't use", "不适用于", "不要用于", "请勿用于", "勿用于")
 
 
 class Report:
@@ -249,6 +255,115 @@ def strip_dot_slash(raw_path: str) -> str:
     return raw_path
 
 
+def git_ignored_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
+    """Return subset of rel_paths ignored by git (empty set outside git repos)."""
+    if not rel_paths:
+        return set()
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "check-ignore", "--stdin"],
+        input="\n".join(rel_paths) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1):
+        return set()
+    return {line.strip().rstrip("/") for line in proc.stdout.splitlines() if line.strip()}
+
+
+def check_inline_paths(md_file: Path, repo_root: Path, report: Report) -> None:
+    """Verify inline backtick-quoted repo paths outside fenced code blocks."""
+    text = strip_fenced_blocks(md_file.read_text(encoding="utf-8"))
+    top_dirs = {p.name for p in repo_root.iterdir() if p.is_dir() and p.name != ".git"}
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    for m in INLINE_CODE_RE.finditer(text):
+        raw = m.group(1).strip()
+        if not raw or " " in raw or "\t" in raw:
+            continue
+        if raw.startswith(("/", "~", "$", "-", "http://", "https://", "file://", "git@", "#")):
+            continue
+        if any(
+            ch in raw
+            for ch in ("*", "<", ">", "{", "}", "|", "?", "[", "]", ":", ";", "=", "(", ")", "'", '"')
+        ):
+            continue
+        path_part = strip_dot_slash(raw.split("#", 1)[0])
+        if not path_part or "/" not in path_part:
+            continue
+        first = path_part.split("/", 1)[0]
+        if first not in top_dirs:
+            continue
+        if path_part not in seen:
+            seen.add(path_part)
+            candidates.append(path_part)
+
+    verified = 0
+    missing_candidates: list[str] = []
+    for cand in candidates:
+        if (repo_root / cand).exists():
+            verified += 1
+        elif not any(part in SKIP_GENERATED_SEGMENTS for part in Path(cand).parts):
+            missing_candidates.append(cand)
+
+    ignored = git_ignored_paths(repo_root, missing_candidates)
+    missing = [cand for cand in missing_candidates if cand.rstrip("/") not in ignored]
+
+    rel = display_rel(md_file, repo_root)
+    if missing:
+        for item in missing:
+            report.fail(f"{rel}: referenced path '{item}' does not exist.")
+    else:
+        report.ok(f"{rel}: verified {verified} inline path(s).")
+
+
+def find_referenced_doc_indexes(agents_md: Path, repo_root: Path) -> list[Path]:
+    """Return existing documentation index files (e.g. docs/README.md) referenced in AGENTS.md."""
+    text = strip_fenced_blocks(agents_md.read_text(encoding="utf-8"))
+    resolved_root = repo_root.resolve()
+    resolved_agents = agents_md.resolve()
+    raw_targets: list[str] = []
+
+    for m in MD_LINK_RE.finditer(text):
+        raw = m.group(1).strip()
+        if raw:
+            raw_targets.append(raw.split()[0].strip("<>"))
+
+    for m in INLINE_CODE_RE.finditer(text):
+        raw = m.group(1).strip()
+        if raw and " " not in raw and "\t" not in raw:
+            raw_targets.append(raw)
+
+    found: dict[Path, Path] = {}
+    for target in raw_targets:
+        if not target or target.startswith("#") or target.lower().startswith(URL_SCHEMES):
+            continue
+        if target.startswith(("/", "~", "$", "-", "git@")):
+            continue
+        if any(
+            ch in target
+            for ch in ("*", "<", ">", "{", "}", "|", "?", "[", "]", ":", ";", "=", "(", ")", "'", '"')
+        ):
+            continue
+        path_part = strip_dot_slash(unquote(target.split("#", 1)[0].split("?", 1)[0]))
+        if not path_part or "/" not in path_part:
+            continue
+        candidate = (agents_md.parent / path_part).resolve()
+        if not candidate.is_file() or candidate == resolved_agents:
+            continue
+        try:
+            rel_to_root = candidate.relative_to(resolved_root)
+        except ValueError:
+            continue
+        if candidate.parent == resolved_root:
+            continue
+        if candidate.name.lower() in ("readme.md", "index.md"):
+            found.setdefault(candidate, repo_root / rel_to_root)
+
+    return sorted(found.values(), key=lambda p: display_rel(p, repo_root))
+
+
 def parse_workflow_table(agents_md: Path) -> list[str]:
     """Return raw repo-relative path strings listed in '## Repository Workflows'."""
     text = agents_md.read_text(encoding="utf-8")
@@ -429,14 +544,23 @@ def check_skills(
         if not desc:
             report.fail(f"{rel}: frontmatter missing 'description'.")
 
-        lower_body = body.lower()
+        body_no_fence = strip_fenced_blocks(body)
+        lower_body = body_no_fence.lower()
         lower_desc = desc.lower()
-        has_positive = "## use when" in lower_body or "use when" in lower_desc or "use only when" in lower_desc
-        has_negative = "## do not use when" in lower_body or "do not use" in lower_desc
+        has_positive = any(m in lower_body for m in POSITIVE_BODY_MARKERS) or any(
+            m in lower_desc for m in POSITIVE_DESC_MARKERS
+        )
+        has_negative = any(m in lower_body for m in NEGATIVE_BODY_MARKERS) or any(
+            m in lower_desc for m in NEGATIVE_DESC_MARKERS
+        )
         if not has_positive:
-            report.fail(f"{rel}: missing positive trigger ('## Use When' or 'Use when' in description).")
+            report.fail(
+                f"{rel}: missing positive trigger ('## Use When' / '## 适用场景' or trigger phrase in description)."
+            )
         if not has_negative:
-            report.fail(f"{rel}: missing negative boundary ('## Do Not Use When' or 'Do not use' in description).")
+            report.fail(
+                f"{rel}: missing negative boundary ('## Do Not Use When' / '## 不适用场景' or negative boundary in description)."
+            )
 
         if skill_md.resolve() not in routed_resolved:
             report.fail(f"{rel}: not registered in root AGENTS.md '## Repository Workflows' table.")
@@ -455,6 +579,12 @@ def check_skills(
                 report.ok(f"{rel}: passed skills-ref validation.")
 
         check_markdown_links(skill_md, repo_root, report)
+        try:
+            is_inside_repo = skill_md.resolve().is_relative_to(repo_root.resolve())
+        except ValueError:
+            is_inside_repo = False
+        if is_inside_repo:
+            check_inline_paths(skill_md, repo_root, report)
 
     if not skills_ref:
         report.ok(f"Checked {len(skills)} repository skill(s) (skills-ref not installed; skipped optional check).")
@@ -616,9 +746,15 @@ def main() -> int:
 
     check_engineering_principles(agents_md, canonical, report)
     check_markdown_links(agents_md, repo_root, report)
+    check_inline_paths(agents_md, repo_root, report)
+
+    for doc_index in find_referenced_doc_indexes(agents_md, repo_root):
+        check_markdown_links(doc_index, repo_root, report)
+        check_inline_paths(doc_index, repo_root, report)
 
     for nested in find_nested_agents_md(repo_root, agents_md.resolve()):
         check_markdown_links(nested, repo_root, report)
+        check_inline_paths(nested, repo_root, report)
 
     routed_paths = parse_workflow_table(agents_md)
     check_skills(repo_root, routed_paths, args.skill_root, report)

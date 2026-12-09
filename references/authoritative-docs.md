@@ -8,7 +8,8 @@ Maintain a documentation index listing each document's purpose and authority. Ke
 
 - **One doc, one mode (Diataxis)**: keep **reference** docs dry and factual (architecture maps, state tables, schemas, contracts), **how-to** docs purely action-oriented (runbooks, testing gates, release steps), and **explanation** docs focused on rationale and tradeoffs (ADRs, design history). Split and link rather than mixing modes.
 - **Concrete prose**: name real symbols, paths, flags, and commands. Cut filler, hedging, abstract buzzwords, and sentences that could be pasted unchanged into any other repository.
-- **Link enforcement**: when a rule is already enforced by tests, schemas, linters, CI, or scripts, link directly to that entry point.
+- **Link enforcement**: when a rule is already enforced by tests, schemas, linters, CI, or scripts, link directly to that entry point. For repositories with existing technical debt or ongoing migrations, document existing baseline/ratchet gates (freezing legacy counts while blocking new violations) rather than rewriting them as aspirational prose rules; do not add unapproved enforcement scripts.
+- **Test-layer ownership**: when a repository maintains multiple test layers (unit, contract/service, E2E/browser), record which risk belongs to which layer (`one risk = one owning layer`) so domain logic stays in fast tests instead of duplicating into slow end-to-end suites.
 
 ## Module documentation
 
@@ -68,6 +69,7 @@ For each important boundary, record:
 - Where validation and error translation happen (validate and narrow types at the boundary; trust internal types inside).
 - Who may perform side effects.
 - Who owns startup, shutdown, timeouts, and cleanup.
+- Observed external-system quirks or version differences that adapters normalize, linked to boundary tests rather than left as folklore.
 - Which tests prove the boundary holds.
 
 Lower-level capability does not authorize public exposure. Crossing a boundary requires an approved contract, validation, error semantics, observability, tests, and retirement or rollback handling where risk warrants it.

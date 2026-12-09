@@ -113,6 +113,8 @@ Also interview the repository on runtime verification:
 
 Run safe, read-only default checks (such as unit tests, linters, typechecks, or `--help`) to confirm documented commands work. Never run destructive, privileged, credentialed, or remote commands without approval.
 
+**Re-calibrating an existing harness:** When a root `AGENTS.md` already exists, run `python3 scripts/verify_harness.py --repo-root <repo-root>` upfront as a read-only baseline diagnostic (surfacing canonical-principle drift, broken links/paths, legacy `skills/` dirs, and unregistered skills), and diff documented modules/processes, public commands, verification gates, and workflows against live manifests and entrypoints. Preserve proven repository-specific invariants rather than flattening them back into generic boilerplate.
+
 Before proposing any design change, check existing dependencies' docs and type definitions, and study how mature products or standards solve the problem. Retain those sources as decision evidence.
 
 ### 2. Classify material
@@ -150,7 +152,8 @@ Prefer existing directory structures and filenames. Do not create empty docs or 
    - Change scope and implementation workflow.
    - The design decision rule: changes to module decomposition, state ownership, architectural boundaries, or public/internal contracts require documenting current evidence, presenting options and a recommendation, obtaining a user decision, and recording it before implementation.
    - Key architecture and state ownership invariants needed on most tasks.
-   - Safe default verification commands (verified to work) and explicit integration gates.
+   - Safe default verification commands (verified to work), distinguishing fast focused inner-loop selectors from full-suite and explicit integration gates, plus the repository's test-layer placement rule when multi-layer suites exist.
+   - Enforced rules table (`Rule | Enforced by | Failure mode prevented`) when the repository already has custom lints, structural invariants, or baseline ratchets—pointing to mechanical checks instead of duplicating enforceable rules as bare prose.
    - External side-effect and destructive-operation safeguards.
    - Documentation synchronization rules.
    - Repository workflow routing table (when repository skills exist).
